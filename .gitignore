@@ -1,0 +1,6 @@
+# Downloaded workspace: source, checkpoints (~4 GB) and Qwen3 config are
+# fetched at runtime by the SkinTokens Model Downloader node.
+SkinTokens/
+
+__pycache__/
+*.pyc
