@@ -143,6 +143,7 @@ class SkinTokensAutoRig:
         stem = Path(src).stem
         out_rel = f"{OUTPUT_SUBDIR}/{stem}_rigged.glb"
         out_abs = os.path.join(folder_paths.get_output_directory(), OUTPUT_SUBDIR, f"{stem}_rigged.glb")
+        os.makedirs(os.path.dirname(out_abs), exist_ok=True)
 
         params = {
             "top_k": top_k,

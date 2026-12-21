@@ -173,6 +173,27 @@ def flash_attention(q, k, v):
     )),
 )
 
+# diffusers >=0.4x removed LayerNorm re-export from diffusers.models.normalization.
+COMPAT_PATCHES = (
+    ("src/model/skin_vae/autoencoders/autoencoder_kl_tripo2.py", (
+        ("from diffusers.models.normalization import LayerNorm", "from torch.nn import LayerNorm"),
+    )),
+    ("src/model/skin_vae/transformers/tripo2_transformer.py", (
+        (
+            "from diffusers.models.normalization import (\n"
+            "    AdaLayerNormContinuous,\n"
+            "    FP32LayerNorm,\n"
+            "    LayerNorm,\n"
+            ")",
+            "from diffusers.models.normalization import (\n"
+            "    AdaLayerNormContinuous,\n"
+            "    FP32LayerNorm,\n"
+            ")\n"
+            "from torch.nn import LayerNorm",
+        ),
+    )),
+)
+
 
 def _patch_attention():
     for rel, patches in ATTENTION_PATCHES:
@@ -190,7 +211,18 @@ def _patch_attention():
             src = src.replace(needle, repl)
         with open(path, "w", encoding="utf-8") as f:
             f.write(src)
-    _download_models()
+    for rel, patches in COMPAT_PATCHES:
+        path = os.path.join(WORKSPACE, rel)
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
+        changed = False
+        for needle, repl in patches:
+            if needle in src:
+                src = src.replace(needle, repl)
+                changed = True
+        if changed:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
     return WORKSPACE
 
 
@@ -216,10 +248,28 @@ def rig_mesh(input_path, output_path, params):
     # ComfyUI runs with the cudaMallocAsync allocator, which cannot share CUDA
     # tensor handles with the dataloader worker process (shareIpcHandle).
     env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
-    proc = subprocess.Popen(args, cwd=WORKSPACE, env=env)
-    if proc.wait() != 0:
+    proc = subprocess.Popen(
+        args,
+        cwd=WORKSPACE,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    tail_lines = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="")
+        tail_lines.append(line.rstrip())
+        if len(tail_lines) > 40:
+            tail_lines.pop(0)
+    ret = proc.wait()
+    if ret != 0:
+        tail = "\n".join(tail_lines[-12:])
         raise SkinTokensError(
-            f"SkinTokens exited with code {proc.returncode}, see the ComfyUI console for details"
+            f"SkinTokens exited with code {ret}:\n{tail}" if tail else f"SkinTokens exited with code {ret}"
         )
     if not os.path.exists(output_path):
         raise SkinTokensError("SkinTokens finished but produced no output file")
