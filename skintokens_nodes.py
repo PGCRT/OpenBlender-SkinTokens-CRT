@@ -1,4 +1,5 @@
 import os
+import uuid
 from pathlib import Path
 
 import folder_paths
@@ -58,7 +59,10 @@ class SkinTokensGLBLoader:
         chosen = cls._chosen(model_file, path)
         if not chosen:
             return ""
-        return os.path.getmtime(_resolve_mesh(chosen))
+        try:
+            return os.path.getmtime(_resolve_mesh(chosen))
+        except (ValueError, OSError):
+            return ""
 
     @classmethod
     def VALIDATE_INPUTS(cls, model_file, path=""):
@@ -141,8 +145,9 @@ class SkinTokensAutoRig:
             raise SkinTokensError(f"Invalid SkinTokens workspace: {workspace}")
 
         stem = Path(src).stem
-        out_rel = f"{OUTPUT_SUBDIR}/{stem}_rigged.glb"
-        out_abs = os.path.join(folder_paths.get_output_directory(), OUTPUT_SUBDIR, f"{stem}_rigged.glb")
+        out_name = f"{stem}_{uuid.uuid4().hex[:8]}_rigged.glb"
+        out_rel = f"{OUTPUT_SUBDIR}/{out_name}"
+        out_abs = os.path.join(folder_paths.get_output_directory(), OUTPUT_SUBDIR, out_name)
         os.makedirs(os.path.dirname(out_abs), exist_ok=True)
 
         params = {

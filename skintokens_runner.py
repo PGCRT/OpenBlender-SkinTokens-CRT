@@ -1,12 +1,20 @@
+import atexit
+import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import urllib.request
 import zipfile
 
 PACK_DIR = os.path.dirname(os.path.abspath(__file__))
 WORKSPACE = os.path.join(PACK_DIR, "SkinTokens")
+WORKER_SCRIPT = os.path.join(PACK_DIR, "skintokens_worker.py")
+IDLE_SHUTDOWN_SEC = 300.0
+
+_WORKSPACE_READY = False
+_UNLOAD_HOOK_INSTALLED = False
 
 HF_REPO_ID = "VAST-AI/SkinTokens"
 MODEL_CKPT = "experiments/articulation_xl_quantization_256_token_4/grpo_1400.ckpt"
@@ -27,12 +35,16 @@ def _code_ready():
 
 
 def ensure_workspace():
+    global _WORKSPACE_READY
+    if _WORKSPACE_READY and _code_ready():
+        return WORKSPACE
     if not _code_ready():
         _download_code()
     _make_entry_scripts()
     _patch_bpy_spawn()
     _patch_attention()
     _download_models()
+    _WORKSPACE_READY = True
     return WORKSPACE
 
 
@@ -226,8 +238,191 @@ def _patch_attention():
     return WORKSPACE
 
 
-def rig_mesh(input_path, output_path, params):
-    ensure_workspace()
+class _WarmSkinTokensWorker:
+    """Thread-safe persistent SkinTokens worker with idle timeout and ComfyUI unload hook."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._idle_timer: threading.Timer | None = None
+
+    def _cancel_idle_timer(self) -> None:
+        if self._idle_timer is not None:
+            try:
+                self._idle_timer.cancel()
+            except Exception:
+                pass
+            self._idle_timer = None
+
+    def _arm_idle_timer(self) -> None:
+        self._cancel_idle_timer()
+        timer = threading.Timer(IDLE_SHUTDOWN_SEC, self.shutdown)
+        timer.daemon = True
+        timer.start()
+        self._idle_timer = timer
+
+    def _pump_stderr(self, stream) -> None:
+        try:
+            for line in stream:
+                print(line, end="", flush=True)
+        except Exception:
+            pass
+
+    def _stop_proc_locked(self) -> None:
+        self._cancel_idle_timer()
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                    proc.stdin.flush()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._stop_proc_locked()
+
+    def _ensure_started_locked(self) -> subprocess.Popen:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self._stop_proc_locked()
+        env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
+        args = [
+            sys.executable,
+            WORKER_SCRIPT,
+            WORKSPACE,
+            os.path.join(WORKSPACE, MODEL_CKPT),
+        ]
+        print("[SkinTokens] Starting persistent warm worker ...")
+        proc = subprocess.Popen(
+            args,
+            cwd=WORKSPACE,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        t = threading.Thread(target=self._pump_stderr, args=(proc.stderr,), daemon=True)
+        t.start()
+        self._stderr_thread = t
+
+        ready_line = proc.stdout.readline() if proc.stdout is not None else ""
+        if not ready_line:
+            self._proc = proc
+            self._stop_proc_locked()
+            raise SkinTokensError("SkinTokens warm worker exited before becoming ready")
+        try:
+            msg = json.loads(ready_line)
+        except Exception as exc:
+            self._proc = proc
+            self._stop_proc_locked()
+            raise SkinTokensError(f"SkinTokens warm worker bad startup message: {exc}")
+        if not msg.get("ready"):
+            err = msg.get("error", "unknown startup error")
+            self._proc = proc
+            self._stop_proc_locked()
+            raise SkinTokensError(f"SkinTokens warm worker failed to start: {err}")
+
+        self._proc = proc
+        print("[SkinTokens] Warm worker ready.")
+        return proc
+
+    def rig(self, input_path: str, output_path: str, params: dict) -> None:
+        with self._lock:
+            self._cancel_idle_timer()
+            last_err = None
+            for attempt in range(2):
+                try:
+                    proc = self._ensure_started_locked()
+                    req = {
+                        "cmd": "rig",
+                        "input": os.path.abspath(input_path),
+                        "output": os.path.abspath(output_path),
+                        "params": params,
+                    }
+                    assert proc.stdin is not None and proc.stdout is not None
+                    proc.stdin.write(json.dumps(req) + "\n")
+                    proc.stdin.flush()
+                    resp_line = proc.stdout.readline()
+                    if not resp_line:
+                        raise SkinTokensError("SkinTokens warm worker terminated mid-job")
+                    resp = json.loads(resp_line)
+                    if not resp.get("ok"):
+                        raise SkinTokensError(str(resp.get("error") or "SkinTokens rig failed"))
+                    self._arm_idle_timer()
+                    return
+                except SkinTokensError:
+                    if attempt == 0 and (self._proc is None or self._proc.poll() is not None):
+                        last_err = None
+                        self._stop_proc_locked()
+                        continue
+                    self._arm_idle_timer()
+                    raise
+                except Exception as exc:
+                    last_err = exc
+                    self._stop_proc_locked()
+                    if attempt == 0:
+                        continue
+                    raise SkinTokensError(f"SkinTokens warm worker error: {exc}")
+            if last_err is not None:
+                raise SkinTokensError(str(last_err))
+
+
+_WARM_WORKER = _WarmSkinTokensWorker()
+atexit.register(_WARM_WORKER.shutdown)
+
+
+def shutdown_warm_worker() -> None:
+    _WARM_WORKER.shutdown()
+
+
+def _install_comfy_unload_hook() -> None:
+    global _UNLOAD_HOOK_INSTALLED
+    if _UNLOAD_HOOK_INSTALLED:
+        return
+    try:
+        import comfy.model_management as mm
+
+        if getattr(mm, "_ob_skintokens_unload_hooked", False):
+            _UNLOAD_HOOK_INSTALLED = True
+            return
+        orig_unload = mm.unload_all_models
+
+        def _wrapped_unload_all_models(*args, **kwargs):
+            try:
+                _WARM_WORKER.shutdown()
+            except Exception:
+                pass
+            return orig_unload(*args, **kwargs)
+
+        mm.unload_all_models = _wrapped_unload_all_models
+        mm._ob_skintokens_unload_hooked = True
+        _UNLOAD_HOOK_INSTALLED = True
+    except Exception:
+        pass
+
+
+_install_comfy_unload_hook()
+
+
+def _rig_mesh_oneshot(input_path, output_path, params):
     args = [
         sys.executable,
         os.path.join(WORKSPACE, "demo_entry.py"),
@@ -244,9 +439,6 @@ def rig_mesh(input_path, output_path, params):
         if params[flag]:
             args.append("--" + flag)
 
-    print(f"[SkinTokens] Rigging {input_path}")
-    # ComfyUI runs with the cudaMallocAsync allocator, which cannot share CUDA
-    # tensor handles with the dataloader worker process (shareIpcHandle).
     env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
     proc = subprocess.Popen(
         args,
@@ -271,6 +463,22 @@ def rig_mesh(input_path, output_path, params):
         raise SkinTokensError(
             f"SkinTokens exited with code {ret}:\n{tail}" if tail else f"SkinTokens exited with code {ret}"
         )
+
+
+def rig_mesh(input_path, output_path, params):
+    ensure_workspace()
+    _install_comfy_unload_hook()
+    print(f"[SkinTokens] Rigging {input_path}")
+    if os.path.isfile(WORKER_SCRIPT):
+        try:
+            _WARM_WORKER.rig(input_path, output_path, params)
+        except SkinTokensError:
+            raise
+        except Exception as exc:
+            print(f"[SkinTokens] Warm worker unavailable ({exc}); falling back to one-shot subprocess.")
+            _rig_mesh_oneshot(input_path, output_path, params)
+    else:
+        _rig_mesh_oneshot(input_path, output_path, params)
     if not os.path.exists(output_path):
         raise SkinTokensError("SkinTokens finished but produced no output file")
     print(f"[SkinTokens] Exported {output_path}")
